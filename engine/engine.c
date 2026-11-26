@@ -35,6 +35,10 @@ typedef struct { int key, on, vel; float ug, ph1, ph2, pitch, target, det, panof
     float hz1, hz2, lf1, lf2, fmk, m1, m2, m3, m4, cut, reso, c2, gfac, panl, panr;
     int fm_on, dly_w;
     float dly[8192];   /* the Control Delay source: the chosen source, delayed by 12.6 ms per Time step (up to 1.6 s) at the control rate */
+    /* Modulation, live (read by get_param("live_mod")): age = the note-on count when the voice started (the newest sounding voice has the
+     * highest), live_ok = voice_control has run for it; live_fm, live_vol, live_lrate[2] = FM amount, volume and LFO 1/2 rates as the voice
+     * uses them (0..127, the parameters' units; the other modulated controls are the control-rate fields above) */
+    uint32_t age; int live_ok; float live_fm, live_vol, live_lrate[2];
 } voice_t;
 #define MAX_BANKS 24
 #define PATHLEN 1400
@@ -68,6 +72,7 @@ typedef struct {
     int arp_n, arp_down, arp_step, arp_idx, arp_dirn, arp_sound, arp_hold_clear;
     double arp_timer;
     float host_bpm;              /* the host tempo (the wrapper sends it as "lfo_bpm"); Arp Tempo 0 ("extern") follows it */
+    uint32_t nstarts;            /* voices started so far: each voice's age, for get_param("live_mod") */
 } inst_t;
 enum { P_FX_TYPE = 76, P_FX_P1 = 81, P_CHORUS = 82, P_FX_P2 = 83, P_FX_P3 = 86 };
 enum { P_OSC1_OCT = 1, P_OSC1_SEMI = 2, P_OSC1_DET = 3, P_OSC1_KT = 6, P_OSC2_OCT = 12, P_OSC2_SEMI = 13, P_OSC2_DET = 14,
@@ -228,6 +233,7 @@ static void start_voice(inst_t *s, int idx, int note, int vel, float det, float 
     float from = legato || (gl && s->last_pitch > 0) ? (legato ? v->pitch : s->last_pitch) : (float)note;
     memset(v, 0, sizeof *v);
     v->key = note; v->on = 1; v->vel = vel; v->det = det; v->panoff = panoff;
+    v->age = ++s->nstarts;   /* live_mod: the newest voice */
     v->ug = nvoices <= 1 ? 1.0f : 1.0f - 0.015f * (nvoices - 2);   /* stacked voices keep nearly full level each (firmware, factory-sound comparison: dual 1.4-1.7x, unison about 2.8x one voice, summing incoherently) */
     v->target = (float)note;
     v->pitch = gl ? from : (float)note;
@@ -458,6 +464,25 @@ static int get_param(void *p, const char *k, char *buf, int n) {
         return o;
     }
     if (!strcmp(k, "program")) return snprintf(buf, n, "%d", s->program);
+    /* Modulation, live: where the newest sounding voice has its modulated controls now (keytrack, envelope and velocity amounts, wave envelope,
+     * the matrix), in the parameters' own units (0..127; the wave starts 0..63), clamped to their ranges as the knobs are; {} while no voice sounds */
+    if (!strcmp(k, "live_mod")) {
+        const voice_t *nv = NULL;
+        for (int j = 0; j < NV; j++) {
+            const voice_t *v = &s->v[j];
+            if ((v->on || v->aenv.level != 0) && v->live_ok && (!nv || v->age > nv->age)) nv = v;
+        }
+        if (!nv) return snprintf(buf, n, "{}");
+        float c1 = nv->cut < 0 ? 0 : nv->cut > 127 ? 127 : nv->cut, c2 = nv->c2 < 0 ? 0 : nv->c2 > 127 ? 127 : nv->c2;
+        float r1 = nv->live_lrate[0] < 0 ? 0 : nv->live_lrate[0] > 127 ? 127 : nv->live_lrate[0];
+        float r2 = nv->live_lrate[1] < 0 ? 0 : nv->live_lrate[1] > 127 ? 127 : nv->live_lrate[1];
+        return snprintf(buf, n, "{\"f1_cutoff\":%.2f,\"f1_reso\":%.2f,\"f1_special\":%d,\"f2_cutoff\":%.2f,\"w1_start\":%d,\"w2_start\":%d,"
+                        "\"mix_w1\":%.2f,\"mix_w2\":%.2f,\"mix_ring\":%.2f,\"mix_noise\":%.2f,\"osc1_fm\":%.2f,\"volume\":%.2f,"
+                        "\"fenv_a\":%d,\"fenv_d\":%d,\"fenv_s\":%d,\"fenv_r\":%d,\"aenv_a\":%d,\"aenv_d\":%d,\"aenv_s\":%d,\"aenv_r\":%d,"
+                        "\"lfo1_rate\":%.2f,\"lfo2_rate\":%.2f}",
+                        c1, nv->reso, nv->spec, c2, nv->slot1, nv->slot2, nv->m1, nv->m2, nv->m3, nv->m4, nv->live_fm, nv->live_vol,
+                        nv->fa, nv->fd, nv->fs, nv->fr, nv->aa, nv->ad, nv->as, nv->ar, r1, r2);
+    }
     if (!strncmp(k, "play_v", 6) && k[6] >= '1' && k[6] <= '4' && !k[7]) return snprintf(buf, n, "%d", play_get(s, k[6] - '0'));
     if (!strcmp(k, "bank")) return snprintf(buf, n, "%d", s->cur_bank);
     {   /* "<key>_on": the selection state of a list tile (the wrapper uses it as the tile's value; the tile's text is not a value) */
@@ -759,6 +784,8 @@ static void voice_control(inst_t *s, voice_t *v) {
             v->lfov[1] = lfo_eval(&v->lfo[1], p->d[o + 1], p->d[o + 4]);
         } else v->lfov[l] = lfo_tick_n(&v->lfo[l], p->d[o + 1], p->d[o] + dest[l ? 28 : 26], p->d[o + 4], p->d[o + 5], CTL_N);
     }
+    for (int l = 0; l < 2; l++)   /* live_mod: the rate each LFO runs at (synced, or LFO 2 locked to LFO 1: the knob, unmodulated) */
+        v->live_lrate[l] = p->d[l ? 169 : 162] || (l && p->d[172]) ? p->d[l ? 166 : 159] : p->d[l ? 166 : 159] + dest[l ? 28 : 26];
     /* pitch: bend range 0..120 semitones, 121 harmonic (treated as 2 here), 122 global (2 until the global range exists) */
     float bend1 = p->d[5] <= 120 ? p->d[5] : 2.0f, bend2 = p->d[17] <= 120 ? p->d[17] : 2.0f;
     float st1 = dest[0] + dest[1] + s->bend * bend1, st2 = dest[0] + dest[2] + s->bend * bend2;
@@ -775,6 +802,7 @@ static void voice_control(inst_t *s, voice_t *v) {
     v->slot2 = clampi(iround(p->d[P_W2_START] + wk2 + we2 + 0.5f * (lk ? dest[3] : dest[4])), p->d[41] ? 60 : 63);
     float fma = clampf(p->d[7] + dest[34], 127.0f);
     v->fm_on = fma > 0; v->fmk = fma > 0 ? 0.085f * powf(fma / 16.0f, 2.8f) : 0.0f;
+    v->live_fm = fma;   /* live_mod */
     v->m1 = clampf(p->d[P_MIX_W1] + dest[5], 127.0f); v->m2 = clampf(p->d[P_MIX_W2] + dest[6], 127.0f); v->m3 = clampf(p->d[P_MIX_RING] + dest[7], 127.0f);
     v->m4 = clampf(p->d[P_MIX_NOISE] + dest[8], 127.0f);
     float a = (p->d[P_AMP_VELO] - 64) / 64.0f;
@@ -791,6 +819,7 @@ static void voice_control(inst_t *s, voice_t *v) {
     if (p->d[P_F2_TYPE]) m2 = cut_compress(m2);   /* the tilt type responds less than the LP to large cutoff modulation */
     v->c2 = p->d[P_F2_CUTOFF] + (p->d[P_F2_KT] - 64) * 0.03125f * (note - 64) + m2;
     float vol = clampf(p->d[P_VOLUME] + dest[12], 127.0f);
+    v->live_vol = vol; v->live_ok = 1;   /* live_mod: the voice's controls are all computed now */
     v->gfac = vg * (vol / 127.0f) * v->ug;
     float pan = p->d[P_PAN] + v->panoff * 63.5f;   /* the matrix does nothing to Panning in the firmware (measured: constant, velocity and keytrack sources at +-63); unison/dual spread moves the voice off the sound's pan position */
     pan = pan < 0 ? 0 : pan > 127 ? 127 : pan;
